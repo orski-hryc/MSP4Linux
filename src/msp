@@ -1,0 +1,330 @@
+#!/bin/sh
+# msp - run MovieStarPlanet on Linux with the bundled Wine.
+set -eu
+
+self=$(readlink -f "$0")
+app=${self%/bin/msp}                       # program files, replaced on upgrade
+home=${app%/app}                           # everything msp owns
+prefix=$home/prefix                        # Wine prefix: saved logins, settings
+game=$app/game
+wine=$app/wine/bin/wine
+bb=$app/bin/busybox
+bin_dir=${MSP_BIN_DIR:-$HOME/.local/bin}
+share_dir=${XDG_DATA_HOME:-$HOME/.local/share}
+download_page=https://moviestarplanet.com/en/download/
+
+usage() {
+    cat <<'EOF'
+Usage: msp [option]
+
+  (no option)             start the game
+      --scale PERCENT     make text and everything else bigger, for example 150
+                          (remembered; "auto" follows your desktop, the default)
+      --size WxH          set the window size, for example 1280x800
+  -d, --debug             start the game and show Wine and game messages
+  -s, --stop              close the game if it hangs
+  -u, --update            get the newest game client from moviestarplanet.com
+      --doctor            check this computer for problems
+      --reset             forget logins and settings, start fresh
+      --uninstall         remove everything msp installed
+  -V, --version           show versions
+  -h, --help              show this help
+
+Add -y to --reset or --uninstall to skip the question.
+EOF
+}
+
+say() { printf '%s\n' "$*"; }
+die() {
+    printf 'msp: %s\n' "$*" >&2
+    # Started from the app menu there is no terminal to read the error in.
+    if [ ! -t 2 ] && command -v notify-send >/dev/null 2>&1; then
+        notify-send -i moviestarplanet MovieStarPlanet "$*" 2>/dev/null || :
+    fi
+    exit 1
+}
+confirm() {
+    [ "$yes" = 1 ] && return
+    printf '%s [y/N] ' "$1"
+    read -r answer || answer=
+    case $answer in y|Y|yes) ;; *) say "Nothing changed."; exit 1 ;; esac
+}
+
+# Everything below deletes and replaces files under $home, so be sure of it.
+[ "$app" != "$self" ] && [ "$home" != "$app" ] && [ -n "$home" ] && [ -f "$app/wine-version" ] ||
+    die "this must run from an installed copy, use the installer."
+
+# --- environment -----------------------------------------------------------
+
+host_has_lib() {
+    if [ -n "$host_libs" ]; then
+        printf '%s\n' "$host_libs" | grep -qF "	$1 (libc6,x86-64"
+    else
+        for d in /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib64 /lib64 /usr/lib /lib; do
+            [ -e "$d/$1" ] && return 0
+        done
+        return 1
+    fi
+}
+
+# Use a bundled library only when the computer lacks it. Overriding host
+# libraries could break the host's graphics drivers.
+link_missing_libs() {
+    host_libs=$(PATH=$PATH:/sbin:/usr/sbin ldconfig -p 2>/dev/null || :)
+    rm -rf "${home:?}/lib"
+    mkdir -p "$home/lib"
+    for lib in "$app"/lib/*; do
+        host_has_lib "${lib##*/}" || ln -s "$lib" "$home/lib/"
+    done
+}
+
+wine_env() {
+    unset WINEARCH WINELOADER WINESERVER WINEDLLPATH WINE_D3D_CONFIG || :
+    export WINEPREFIX="$prefix"
+    export PATH="$app/wine/bin:$PATH"
+    # No menu entries from Wine itself, no prompt about the unused Gecko.
+    export WINEDLLOVERRIDES="winemenubuilder.exe=d;mshtml=d"
+    export WINEDEBUG="${WINEDEBUG:--all,err+sync}"   # err+sync: see watch()
+    link_missing_libs
+    export LD_LIBRARY_PATH="$home/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+has_certificates() { # the places where Wine looks
+    for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+        /usr/share/ca-certificates/ca-bundle.crt /etc/ssl/certs/*; do
+        [ ! -s "$f" ] || return 0
+    done
+    return 1
+}
+
+# Create the prefix, or refresh it after the bundled Wine changed.
+ensure_prefix() {
+    want=$(cat "$app/wine-version")
+    [ "$(cat "$prefix/.msp-wine" 2>/dev/null || :)" = "$want" ] && return
+    say "Preparing Wine (only needed once)..."
+    mkdir -p "$prefix"
+    wineboot -u >"$home/setup.log" 2>&1 || die "Wine setup failed, see $home/setup.log"
+    wineserver -w
+    [ -f "$prefix/system.reg" ] || die "Wine setup failed, see $home/setup.log"
+    say "$want" > "$prefix/.msp-wine"
+}
+
+# --- commands --------------------------------------------------------------
+
+# Wine sometimes deadlocks while the game starts (seen in 1 of about 50 starts):
+# two threads wait for each other forever. Wine reports who waits for whom, so
+# read its messages and, when two threads block each other, close the game.
+# play() then starts it again. Entries expire, as single waits can be harmless.
+watch() {
+    # shellcheck disable=SC2016
+    "$bb" awk -v show="$debug" -v flag="$home/frozen" '
+        show { print; fflush() }
+        /RtlpWaitForCriticalSection/ && match($0, /in thread [0-9a-f]+, blocked by [0-9a-f]+/) {
+            split(substr($0, RSTART, RLENGTH), w, /[ ,]+/)
+            me = w[3]; other = w[6]; now = systime()
+            waits[me] = other; since[me] = now
+            if (me != other && waits[other] == me && now - since[other] < 70) {
+                print "deadlock" > flag; close(flag)
+                system("wineserver -k")
+                exit
+            }
+        }' <"$home/pipe"
+}
+
+# Wine draws at 96 dpi unless told otherwise, which is tiny on scaled desktops.
+# GNOME, KDE and others publish the right value for X11 programs as Xft.dpi.
+wanted_dpi() {
+    scale=$(cat "$home/scale" 2>/dev/null || echo auto)
+    if [ "$scale" = auto ]; then
+        dpi=$("$app/bin/xprop" -root RESOURCE_MANAGER 2>/dev/null |
+            grep -oE 'Xft\.dpi:(\\t| )*[0-9]+' | grep -oE '[0-9]+$' || echo 96)
+    else
+        dpi=$((scale * 96 / 100))
+    fi
+    if [ "$dpi" -lt 96 ]; then dpi=96; elif [ "$dpi" -gt 480 ]; then dpi=480; fi
+    echo "$dpi"
+}
+
+apply_scale() {
+    dpi=$(wanted_dpi)
+    [ "$(cat "$prefix/.msp-dpi" 2>/dev/null || echo 96)" != "$dpi" ] || return 0
+    "$wine" reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$dpi" /f >/dev/null 2>&1 ||
+        die "cannot change the scale."
+    wineserver -k || :          # read only when Wine starts
+    wineserver -w
+    echo "$dpi" > "$prefix/.msp-dpi"
+    # The saved window size was in the old units: let the game pick a new one.
+    rm -f "$prefix"/drive_c/users/*/AppData/Roaming/MovieStarPlanet/window_state.json
+}
+
+# The game restores its window from this file, and keeps its own proportions.
+set_size() {
+    for user in "$prefix"/drive_c/users/*; do
+        [ "${user##*/}" != Public ] || continue
+        mkdir -p "$user/AppData/Roaming/MovieStarPlanet"
+        printf '{"v":5,"x":40,"y":40,"width":%s,"height":%s}' "${size%x*}" "${size#*x}" \
+            > "$user/AppData/Roaming/MovieStarPlanet/window_state.json"
+    done
+}
+
+already_running() {
+    pid=$(cat "$home/lock" 2>/dev/null) && [ -n "$pid" ] &&
+        tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | grep -q '/msp '
+}
+
+play() {
+    [ -n "${DISPLAY:-}" ] || die "no graphical session found (DISPLAY is not set)."
+    [ -f "$game/MovieStarPlanet.exe" ] || die "the game is missing, run: msp --update"
+    # Without these the game asks to accept untrusted connections. Nobody should.
+    has_certificates || die "this computer has no root certificates, install the package ca-certificates."
+    wine_env
+    cd "$game"
+
+    if already_running; then
+        [ -z "$size$scale" ] || say "The game is already running. Close it and start it again to see the change."
+        # Already running: this only brings the open game to the front.
+        "$wine" MovieStarPlanet.exe
+        return
+    fi
+    echo $$ > "$home/lock"
+    ensure_prefix
+    apply_scale
+    [ -z "$size" ] || set_size
+    # Ctrl+C or a closing terminal must not leave half of the game running.
+    trap 'wineserver -k 2>/dev/null || :; rm -f "$home/pipe"; exit 130' INT TERM HUP
+    tries=0
+    while :; do
+        rm -f "$home/frozen" "$home/pipe"
+        "$bb" mkfifo -m 600 "$home/pipe"
+        watch &
+        status=0
+        "$wine" MovieStarPlanet.exe >"$home/pipe" 2>&1 || status=$?
+        # The embedded browser can outlive the game, so clean it up.
+        wineserver -k || :
+        wait
+        rm -f "$home/pipe"
+        [ -e "$home/frozen" ] || return "$status"
+        rm -f "$home/frozen"
+        tries=$((tries + 1))
+        [ "$tries" -lt 3 ] || die "the game froze $tries times in a row, giving up."
+        say "The game froze, starting it again..." >&2
+    done
+}
+
+fetch() { # fetch URL [FILE]
+    if command -v curl >/dev/null 2>&1; then
+        if [ $# = 2 ]; then curl -fL --proto '=https' --progress-bar -o "$2" "$1"
+        else curl -fsSL --proto '=https' "$1"; fi
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "${2:--}" "$1"
+    else
+        die "downloading needs curl or wget."
+    fi
+}
+
+update() {
+    say "Looking for the newest game client..."
+    page=$(fetch "$download_page") || die "cannot reach moviestarplanet.com."
+    url=$(printf '%s' "$page" | grep -oE 'https://msp-dlshell\.mspcdns\.com/[A-Za-z0-9/._-]+\.exe' | head -n 1)
+    [ -n "$url" ] || die "found no Windows download on $download_page"
+    new=$(printf '%s' "${url##*/}" | sed 's/^[^0-9]*//; s/\.exe$//')
+    old=$(cat "$game/.msp-version" 2>/dev/null || :)
+    if [ "$new" = "$old" ]; then say "Already up to date ($old)."; return; fi
+    say "Downloading version $new..."
+    tmp=$app/update.tmp
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    trap 'rm -rf "$tmp"' EXIT
+    fetch "$url" "$tmp/setup.exe" || die "download failed."
+    "$app/bin/innoextract" -s -d "$tmp" "$tmp/setup.exe" || die "cannot unpack the new client."
+    [ -f "$tmp/app/MovieStarPlanet.exe" ] || die "the new client has an unknown layout."
+    say "$new" > "$tmp/app/.msp-version"
+    stop
+    rm -rf "$game"
+    mv "$tmp/app" "$game"
+    say "Updated to $new."
+}
+
+stop() {
+    [ -d "$prefix" ] || return 0
+    wine_env
+    wineserver -k 2>/dev/null || :
+}
+
+doctor() {
+    problems=0
+    good() { say "  ok    $*"; }
+    bad() { say "  FAIL  $*"; problems=1; }
+    wine_env
+    if v=$("$wine" --version 2>&1); then good "bundled Wine starts ($v)"; else bad "bundled Wine does not start: $v"; fi
+    if [ -f "$game/MovieStarPlanet.exe" ]; then good "game client $(cat "$game/.msp-version")"; else bad "game missing, run: msp --update"; fi
+    if [ -n "${DISPLAY:-}" ]; then good "graphical session"; else bad "no graphical session (DISPLAY is not set)"; fi
+    if host_has_lib libEGL.so.1 || host_has_lib libGL.so.1; then good "graphics driver libraries"
+    else bad "no OpenGL libraries, install your distro's Mesa packages"; fi
+    good "drawing at $(($(wanted_dpi) * 100 / 96))% scale"
+    if has_certificates; then good "root certificates"; else bad "no root certificates, install the package ca-certificates"; fi
+    n=0
+    for lib in "$home"/lib/*; do [ ! -L "$lib" ] || n=$((n + 1)); done
+    good "$n libraries missing on this computer, using bundled ones"
+    if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then good "curl or wget, for --update"
+    else say "  note  no curl or wget, so --update will not work"; fi
+    if [ "$problems" = 0 ]; then say "No problems found."; fi
+    return "$problems"
+}
+
+reset() {
+    confirm "Delete saved logins and settings?"
+    stop
+    rm -rf "$prefix"
+    say "Done. The next start is a fresh one."
+}
+
+uninstall() {
+    confirm "Remove MovieStarPlanet, including saved logins?"
+    stop
+    rm -f "$share_dir/applications/moviestarplanet.desktop" \
+        "$share_dir/icons/hicolor/512x512/apps/moviestarplanet.png"
+    if [ "$(readlink "$bin_dir/msp" 2>/dev/null)" = "$self" ]; then rm -f "$bin_dir/msp"; fi
+    rm -rf "$app" "$prefix" "${home:?}/lib" "$home/lock" "$home/setup.log" "$home/pipe" "$home/frozen" "$home/scale"
+    rmdir "$home" 2>/dev/null || :
+    say "Removed."
+}
+
+# --- arguments -------------------------------------------------------------
+
+action=play size='' scale='' yes=0 debug=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --size)
+            size=${2:-}
+            [ $# -lt 2 ] || shift
+            printf '%s' "$size" | grep -qE '^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$' ||
+                die "the size must look like 1280x800, not '$size'." ;;
+        --scale)
+            scale=${2:-}
+            [ $# -lt 2 ] || shift
+            case $scale in
+                auto|[1-4][0-9][0-9]|500) ;;
+                *) die "the scale must be from 100 to 500, or auto, not '$scale'." ;;
+            esac
+            echo "$scale" > "$home/scale" ;;
+        -d|--debug) debug=1; export WINEDEBUG="err+all,fixme-all" ;;
+        -s|--stop) action=stop ;;
+        -u|--update) action=update ;;
+        --doctor) action=doctor ;;
+        --reset) action=reset ;;
+        --uninstall) action=uninstall ;;
+        --prepare) action=prepare ;;       # used by the installer
+        -y|--yes) yes=1 ;;
+        -V|--version) action=version ;;
+        -h|--help) usage; exit ;;
+        *) usage >&2; die "unknown option '$1'." ;;
+    esac
+    shift
+done
+
+case $action in
+    prepare) wine_env; ensure_prefix ;;
+    version) say "game $(cat "$game/.msp-version" 2>/dev/null || echo none), $(cat "$app/wine-version")" ;;
+    *) "$action" ;;
+esac

@@ -1,0 +1,8 @@
+# Downloads and leftovers of build.sh
+/build/
+
+# The finished .run file: attach it to a GitHub Release
+/dist/
+
+# The official Windows installer: build.sh downloads it
+*.exe
