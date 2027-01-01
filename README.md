@@ -1,4 +1,23 @@
-# this is **VIBESLOP**
+# === Human Created Content ===
+
+I don't know how this code works and I didn't read it. This is **lazy
+vibeslop**.
+
+## Running
+
+Download latest realease `*.run` file and
+
+```bash
+sh *.run
+```
+
+then you can start the game with
+
+```bash
+msp
+```
+
+# === End Human Created Content ===
 
 # MovieStarPlanet for Linux
 
