@@ -76,6 +76,9 @@ if [ -e "$bin_dir/msp" ] && [ ! -L "$bin_dir/msp" ]; then
 fi
 ln -sfn "$msp" "$bin_dir/msp"
 cp "$home/app/game/icons/icon_512.png" "$share_dir/icons/hicolor/512x512/apps/moviestarplanet.png"
+# An icon cache older than this folder is ignored. Without this, a cache left by
+# another program hides the new icon.
+touch "$share_dir/icons/hicolor"
 cat > "$share_dir/applications/moviestarplanet.desktop" <<EOF
 [Desktop Entry]
 Type=Application

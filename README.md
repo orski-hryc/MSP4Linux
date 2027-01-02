@@ -1,28 +1,11 @@
-# === Human Created Content ===
+# Warning
 
 I don't know how this code works and I didn't read it. This is **lazy
 vibeslop**.
 
-## Running
-
-Download latest realease `*.run` file and
-
-```bash
-sh *.run
-```
-
-then you can start the game with
-
-```bash
-msp
-```
-
-# === End Human Created Content ===
-
 # MovieStarPlanet for Linux
 
-Play MovieStarPlanet on Linux from a single file. Nothing else to set up: no
-Wine, no Lutris, no root password.
+Play MovieStarPlanet on Linux from a single file.
 
 ## Install
 
@@ -36,7 +19,6 @@ Then start **MovieStarPlanet** from your app menu, or run:
 msp
 ```
 
-To use it on another computer, copy the `.run` file there and do the same.
 Run a newer `.run` file to upgrade. Your saved logins are kept.
 
 ## Options
@@ -57,15 +39,11 @@ Run a newer `.run` file to upgrade. Your saved logins are kept.
 ## Requirements
 
 - 64-bit Intel/AMD computer and about 2.5 GB of free disk space
-- any desktop distro with glibc 2.25 or newer, so roughly anything since 2017
-- at least 4 GB of memory with swap enabled, 8 GB is comfortable
-- a graphical session (X11, or Wayland with XWayland, which is the default everywhere)
+- any desktop distro with glibc 2.25 or newer
+- about 4 GB of memory
 
-The game uses about 1.9 GB of memory and peaks at 2.4 GB while starting. More
-than half of that is its embedded browser. Limited to 1.5 GB it still ran, with
-850 MB moved to swap. Drawing takes most of one CPU core. These numbers are from
-the login screen on an Intel i7-1265U, busy places in the game may need more.
-Measure a running game with `tests/profile.py`.
+Measure a running game with `tests/profile.py`. If it gets slower over time, run
+`tests/profile.py --watch | tee slow.log` while you play to see what changes.
 
 Musl distros such as Alpine do not work. NixOS would need `nix-ld` (untested).
 ARM computers do not work.
@@ -101,10 +79,10 @@ tests/smoke.sh dist/FILE.run               # real install in a temporary folder
 tests/distros.sh dist/FILE.run /tmp/out    # bare containers of five distros
 ```
 
-## Sharing
-
-The game client belongs to MovieStarPlanet ApS. The full file contains it, so do
-not publish that one without their permission. Share the `--no-game` file instead.
+## Copyright
 
 This is an unofficial project, not connected to MovieStarPlanet ApS.
-MovieStarPlanet 2 is not included, it runs in a normal browser.
+The game client that is downloaded during installation belongs to
+MovieStarPlanet ApS.
+
+GPL license applies only to the code used to download and launch it.

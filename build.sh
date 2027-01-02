@@ -86,6 +86,8 @@ size=$(( $(stat -c %s build/header) - 13 + 6 ))
 sed -i "s/@HEADER_SIZE@/$(printf '%-6s' "$size")/" build/header
 [ "$(stat -c %s build/header)" = "$size" ] || { echo "header size mismatch" >&2; exit 1; }
 out=dist/$name.run
+rm -f "$out.sha256"          # never leave an old checksum next to a new file
 cat build/header "$stage/bin/busybox" build/payload.tar.xz > "$out"
 chmod +x "$out"
+(cd dist && sha256sum "$name.run" > "$name.run.sha256")
 ls -lh "$out"
